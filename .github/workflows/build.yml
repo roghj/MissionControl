@@ -1,0 +1,86 @@
+name: Build
+
+# Gera um zip por firmware a cada envio para o branch ble-xbox.
+# Uma tag "ble-*" (ex.: ble-0.16.2-1) tambem publica os zips em Releases.
+on:
+  push:
+    branches: [ble-xbox]
+    tags: ['ble-*']
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Versao oficial do Mission Control em que este fork se baseia
+  BASE_TAG: v0.16.2
+
+jobs:
+  build:
+    name: Firmware ${{ matrix.firmware }}
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Atmosphere 1.12.2
+          - firmware: 23.5.0
+            atmosphere_libs: 75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1
+            libnx: b156b4774fb2df7b93402169509266da7547fc4c
+          # Atmosphere 1.12.3
+          - firmware: 23.6.0
+            atmosphere_libs: 6a7cd000308f1db6598363505531c480d179b184
+            libnx: 846b36ed45ee65afaafc683edc77cb115b58c689
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar as bibliotecas deste firmware
+        run: |
+          git config --global --add safe.directory '*'
+          git submodule update --init --recursive
+          git -C lib/Atmosphere-libs checkout ${{ matrix.atmosphere_libs }}
+          git -C lib/libnx checkout ${{ matrix.libnx }}
+
+      - name: Compilar libnx
+        run: make -C lib/libnx -j"$(nproc)" install
+
+      - name: Compilar Mission Control
+        run: make dist -j"$(nproc)" GIT_TAG="$BASE_TAG" GIT_BRANCH=ble-xbox
+
+      - name: Conferir o pacote
+        run: |
+          test -s dist/atmosphere/contents/010000000000bd00/exefs.nsp
+          test -f dist/atmosphere/contents/010000000000bd00/flags/boot2.flag
+          mkdir out
+          mv dist/*.zip "out/MissionControl-${BASE_TAG#v}-ble-xbox-fw${{ matrix.firmware }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MissionControl-ble-xbox-fw${{ matrix.firmware }}
+          path: out/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/ble-')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Publicar em Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/*.zip --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --notes "Versao nao oficial do Mission Control com suporte ao controle Xbox Series X|S por Bluetooth LE. Baixe o zip do seu firmware. Substitui o Mission Control oficial (mesmo ID)."
