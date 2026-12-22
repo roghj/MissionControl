@@ -1,3 +1,11 @@
+# Mission Control + Xbox Series BLE
+
+> Unofficial fork of [ndeadly/MissionControl](https://github.com/ndeadly/MissionControl) that adds Bluetooth LE support for the Xbox Series X|S controller (model 1914). It keeps the original program ID (`010000000000bd00`), so it **replaces** the official Mission Control instead of running next to it. Do not report problems with this build to ndeadly.
+>
+> BLE code by Henrique Ferrolho, Adrian Bueno (Steklorez / adrian7123) and Nicolas Gabriel Da Silva Bentes ([Ruby](https://github.com/NicolasGSilva/Ruby)). Licensed under GPL-2.0, as the original.
+>
+> The controller does not remember the console: hold its **sync** button every time it is switched on. BLE options are in the `[ble]` section of `/config/MissionControl/missioncontrol.ini`; the log goes to `/config/MissionControl/ble.log`.
+
 <p align="left">
 <a href="https://github.com/ndeadly/MissionControl/blob/master/LICENSE"><img alt="GitHub" src="https://img.shields.io/github/license/ndeadly/MissionControl"></a>
 <a href="https://github.com/ndeadly/MissionControl/releases/latest"><img alt="GitHub release (latest by date)" src="https://img.shields.io/github/v/release/ndeadly/MissionControl"></a>
