@@ -470,7 +470,6 @@ namespace ams::ble {
         // Blocks while the system has BLE switched off (sleep): any radio activity then wakes the console. A wake
         // re-registers btm's clients, so ours is picked up again afterwards.
         void RecycleRadio();
-        void ArmRememberedReconnect();
 
         void WaitForRadio() {
             bool woke = false;
@@ -513,7 +512,6 @@ namespace ams::ble {
             if (woke) {
                 log::Write("radio cycle after wake");
                 RecycleRadio();
-                ArmRememberedReconnect();
             }
         }
 
@@ -1232,61 +1230,48 @@ namespace ams::ble {
         }
 
         // EXPERIMENT. Bringing an Xbox pad back with its Xbox button alone. Seen on hardware (1914, 23.5.0):
-        // - with the stack left as it was when the link ended, a direct connection is accepted and the pad connects
-        //   about 4 s after its button is pressed; it refuses the key left from the last pairing (gatt result 9);
-        // - after a radio cycle the same request is turned down at once (result 26), always. The likely reason is
-        //   that the stack no longer knows the address as a Bluetooth LE one, which a scan result normally tells it.
-        // Link ends take turns between the two: cycle the radio and look for a way to have the request accepted
-        // (see TeachMethod), or leave the stack alone, drop the old bond once connected and pair again.
-        enum TeachMethod {
-            TeachMethod_None,
-            TeachMethod_ConnectionParameter,    // preferred LE connection parameters make a record for the address
-            TeachMethod_PairedDeviceLe1,        // a paired device record without a key, device type 1
-            TeachMethod_PairedDeviceLe2,        // the same, device type 2 (LE in Broadcom's own numbering)
-            TeachMethod_Background,             // a background connection request first
-            TeachMethod_Bond,                   // an LE bond asked for without a link: SMP connects by itself
-            TeachMethod_Count
+        // - with the stack left as it was when the link ended, a direct connection request is accepted and the pad
+        //   connects a few seconds after its button is pressed. Scans never report it then, so it is probably
+        //   advertising straight at this console, that is, it does remember it;
+        // - after a radio cycle the request is turned down at once (result 26), whatever is tried (connection
+        //   parameters, paired device records, background request): the stack has forgotten the address is an LE one;
+        // - the key left from the last pairing fails (gatt result 9), and a new bond asked for over the new link
+        //   with the old one still on record makes the stack drop the link within 90 ms.
+        // So the stack is left alone, and each press of the button tries the next of the ways below. The ones that
+        // ask for a bond come last, since a refused bond leaves the stack refusing.
+        enum ReconnectMethod {
+            ReconnectMethod_Unencrypted,    // use the HID service without encryption
+            ReconnectMethod_RemoveThenRead, // old bond removed while the link is down, authenticated reads, no bond asked for
+            ReconnectMethod_RemoveThenPair, // old bond removed while the link is down, then a new one
+            ReconnectMethod_CancelThenPair, // the same, with whatever pairing the stack thinks is going on cancelled first
+            ReconnectMethod_RestartBle,     // only the LE half of the stack restarted, then a new bond
+            ReconnectMethod_Count
         };
-        constexpr TimeSpan TeachMethodWindow   = TimeSpan::FromSeconds(25);
-        constexpr TimeSpan ReconnectKeptWindow = TimeSpan::FromSeconds(60);
-        constexpr int MaxReconnectFailures = 6;
+        constexpr TimeSpan ReconnectWindow = TimeSpan::FromSeconds(60);
         constinit bool g_reconnect_pending = false;
-        constinit bool g_reconnect_cycled = true;
-        constinit bool g_reconnect_keep_stack_next = true;
-        constinit int g_reconnect_failures = 0;
-        constinit int g_teach_method = TeachMethod_None;
+        constinit int g_reconnect_method = ReconnectMethod_Unencrypted;
         constinit bluetooth::Address g_reconnect_address = {};
 
-        void ArmReconnect(const bluetooth::Address &address, bool cycled) {
-            if (mitm::GetGlobalConfig()->ble.xbox_button_reconnect) {
-                g_reconnect_address = address;
-                g_reconnect_pending = true;
-                g_reconnect_cycled = cycled;
-                g_reconnect_failures = 0;
+        bool ArmReconnect(const bluetooth::Address &address) {
+            if (!mitm::GetGlobalConfig()->ble.xbox_button_reconnect || (g_reconnect_method >= ReconnectMethod_Count)) {
+                return false;
             }
+            g_reconnect_address = address;
+            g_reconnect_pending = true;
+            return true;
         }
 
-        // After the console starts or wakes, the pad used last is the one expected back
-        void ArmRememberedReconnect() {
-            bluetooth::Address address;
-            {
-                std::scoped_lock lk(g_autoconnect_lock);
-                if (g_remembered_count == 0) {
-                    return;
-                }
-                address = g_remembered[0];
+        // An attempt over a link the Xbox button brought up came to nothing. Returns whether another way is left to
+        // try, in which case the stack must not be restarted.
+        bool NoteReconnectFailure(const char *what) {
+            log::Write("button test: method %d FAILED (%s)", g_reconnect_method, what);
+            ++g_reconnect_method;
+            g_pairing_failed_tick = 0;
+            g_reconnect_pending = g_reconnect_method < ReconnectMethod_Count;
+            if (!g_reconnect_pending) {
+                log::Write("button test: every method failed");
             }
-            if (!IsKnownEightBitDo(address)) {
-                ArmReconnect(address, true);
-            }
-        }
-
-        // An attempt over a link the Xbox button brought up came to nothing. The radio is cycled after it.
-        void NoteReconnectFailure(const char *what) {
-            ++g_reconnect_failures;
-            log::Write("button test: FAILED (%s), cycled=%u teach=%d failure=%d", what, g_reconnect_cycled, g_teach_method, g_reconnect_failures);
-            g_reconnect_pending = g_reconnect_failures < MaxReconnectFailures;
-            g_reconnect_cycled = true;
+            return g_reconnect_pending;
         }
 
         bool GetLinkAddress(u32 conn_id, bluetooth::Address *out) {
@@ -1311,15 +1296,14 @@ namespace ams::ble {
         }
 
         // The radio is off, or wanted for something else (new pads while the Controllers screen is open, a classic
-        // pad connecting): the wait for the button is taken up again later
+        // pad connecting)
         bool ReconnectInterrupted() {
             if (!events::IsRadioEnabled()) {
                 log::Write("button test: radio went off");
                 return true;
             }
             if (events::IsPairingWindowOpen() || events::ClassicActivityWithin(TimeSpan::FromSeconds(2))) {
-                log::Write("button test: radio needed for something else, waiting later");
-                g_reconnect_pending = true;
+                log::Write("button test: radio needed for something else");
                 return true;
             }
             return false;
@@ -1372,124 +1356,43 @@ namespace ams::ble {
             return result;
         }
 
-        void AddLeDeviceRecord(const bluetooth::Address &address, u8 device_type) {
-            SetSysBluetoothDevicesSettings device = {};
-            device.addr = address;
-            std::strncpy(device.name.name, "Xbox Wireless Controller", sizeof(device.name.name) - 1);
-            std::strncpy(device.name2, "Xbox Wireless Controller", sizeof(device.name2) - 1);
-            device.device_type = device_type;
-            Result rc = btdrvAddPairedDeviceInfo(&device);
-            log::Write("button test: btdrvAddPairedDeviceInfo device_type=%u rc=0x%x", device_type, rc.GetValue());
-        }
+        bool WaitForXboxButton(const bluetooth::Address &address, u32 *out_conn_id) {
+            log::Write("button test: method %d, waiting %lds for the Xbox button", g_reconnect_method, ReconnectWindow.GetSeconds());
+            events::SetTarget(&address);
 
-        // SMP opens the LE link by itself when a bond is asked for without one
-        ReconnectWait BondWithoutLink(const bluetooth::Address &address, u32 *out_conn_id) {
-            const auto start = os::GetSystemTick().ToTimeSpan();
-            Result rc = btdrvCreateBond(address, BondTransport_Le);
-            log::Write("button test: btdrvCreateBond without a link rc=0x%x", rc.GetValue());
-            if (R_FAILED(rc)) {
-                return ReconnectWait_Refused;
+            // While the link is down: the stack may refuse to forget a device it is connected to
+            Result rc;
+            if (g_reconnect_method == ReconnectMethod_CancelThenPair) {
+                rc = btdrvCancelBond(address);
+                log::Write("button test: btdrvCancelBond rc=0x%x", rc.GetValue());
             }
-            while ((os::GetSystemTick().ToTimeSpan() - start) < TeachMethodWindow) {
-                if (ReconnectInterrupted()) {
-                    static_cast<void>(btdrvCancelBond(address));
-                    return ReconnectWait_Interrupted;
-                }
-                events::Pump(TimeSpan::FromMilliSeconds(250));
-                if (events::TakeBondComplete()) {
-                    log::Write("button test: bond event after %ld ms", (os::GetSystemTick().ToTimeSpan() - start).GetMilliSeconds());
-                    // Success and failure look the same here; a link that is up takes the request at once
-                    return HoldConnectionRequest(address, TimeSpan::FromSeconds(3), out_conn_id);
-                }
+            if (g_reconnect_method == ReconnectMethod_RestartBle) {
+                rc = btdrvDisableBle();
+                log::Write("button test: btdrvDisableBle rc=0x%x", rc.GetValue());
+                events::Pump(TimeSpan::FromSeconds(1));
+                rc = btdrvEnableBle();
+                log::Write("button test: btdrvEnableBle rc=0x%x", rc.GetValue());
+                events::Pump(TimeSpan::FromSeconds(3));
+                rc = RegisterGattClient(&g_client_if);
+                log::Write("button test: RegisterGattClient rc=0x%x client_if=%u", rc.GetValue(), g_client_if);
             }
-            rc = btdrvCancelBond(address);
-            log::Write("button test: no bond, btdrvCancelBond rc=0x%x", rc.GetValue());
-            return ReconnectWait_TimedOut;
-        }
+            if (g_reconnect_method != ReconnectMethod_Unencrypted) {
+                rc = btdrvRemoveBond(address);
+                log::Write("button test: btdrvRemoveBond with the link down rc=0x%x", rc.GetValue());
+            }
+            events::Pump(TimeSpan::FromMilliSeconds(300));
 
-        // Returns whether the pad came back; out_bonded when the bond was already made on the way
-        bool WaitForXboxButton(const bluetooth::Address &address, u32 *out_conn_id, bool *out_bonded) {
-            *out_bonded = false;
-
-            if (!g_reconnect_cycled) {
-                log::Write("button test: stack left as it was, waiting %lds for the Xbox button", ReconnectKeptWindow.GetSeconds());
-                events::SetTarget(&address);
-                if (HoldConnectionRequest(address, ReconnectKeptWindow, out_conn_id) == ReconnectWait_Connected) {
-                    return true;
-                }
-                events::SetTarget(nullptr);
-                if (events::IsRadioEnabled()) {
-                    CycleForPairing();
-                }
-                g_reconnect_cycled = true;
-                return false;
+            const ReconnectWait result = HoldConnectionRequest(address, ReconnectWindow, out_conn_id);
+            if (result == ReconnectWait_Connected) {
+                return true;
             }
 
-            // A connection asked for within a couple of seconds of a radio cycle fails to be established (0x3e)
-            events::Pump(TimeSpan::FromSeconds(2));
-
-            for (int method = TeachMethod_None; method < TeachMethod_Count; ++method) {
-                if (ReconnectInterrupted()) {
-                    events::SetTarget(nullptr);
-                    return false;
-                }
-                g_teach_method = method;
-                log::Write("button test: teach method %d, up to %lds", method, TeachMethodWindow.GetSeconds());
-                events::SetTarget(&address);
-
-                Result rc;
-                ReconnectWait result;
-                switch (method) {
-                    case TeachMethod_ConnectionParameter: {
-                        constexpr BtdrvBleConnectionParameter Param = {
-                            .min_conn_interval = 6, .max_conn_interval = 12, .min_ce_length = 0, .max_ce_length = 0, .slave_latency = 4, .supervision_tout = 400,
-                        };
-                        rc = btdrvSetBleConnectionParameter(address, &Param, true);
-                        log::Write("button test: btdrvSetBleConnectionParameter rc=0x%x", rc.GetValue());
-                        break;
-                    }
-                    case TeachMethod_PairedDeviceLe1:
-                        AddLeDeviceRecord(address, 1);
-                        break;
-                    case TeachMethod_PairedDeviceLe2:
-                        AddLeDeviceRecord(address, 2);
-                        break;
-                    case TeachMethod_Background:
-                        rc = btdrvConnectGattServer(g_client_if, address, false, 0);
-                        log::Write("button test: background btdrvConnectGattServer rc=0x%x", rc.GetValue());
-                        events::Pump(TimeSpan::FromMilliSeconds(500));
-                        break;
-                    default:
-                        break;
-                }
-                events::Pump(TimeSpan::FromMilliSeconds(300));
-
-                if (method == TeachMethod_Bond) {
-                    result = BondWithoutLink(address, out_conn_id);
-                    *out_bonded = (result == ReconnectWait_Connected);
-                } else {
-                    result = HoldConnectionRequest(address, TeachMethodWindow, out_conn_id);
-                }
-
-                if (result == ReconnectWait_Connected) {
-                    return true;
-                }
-                if (events::IsRadioEnabled()) {
-                    if (method == TeachMethod_Background) {
-                        static_cast<void>(btdrvCancelConnectGattServer(g_client_if, address, false));
-                    } else if ((method == TeachMethod_PairedDeviceLe1) || (method == TeachMethod_PairedDeviceLe2)) {
-                        static_cast<void>(btdrvRemoveBond(address));
-                    }
-                }
-                events::SetTarget(nullptr);
-                if (result == ReconnectWait_Interrupted) {
-                    return false;
-                }
-                events::Pump(TimeSpan::FromMilliSeconds(700));
+            // Nothing more can come of it: let the sync button work as usual
+            log::Write("button test: over (%s)", (result == ReconnectWait_Refused) ? "request refused" : (result == ReconnectWait_TimedOut) ? "button not pressed" : "interrupted");
+            if (result == ReconnectWait_Refused) {
+                ++g_reconnect_method;
             }
-
-            // What is left is the background scan, which takes the remembered pad however it advertises
-            log::Write("button test: no method brought the pad back, going on with scans");
+            events::SetTarget(nullptr);
             if (events::IsRadioEnabled()) {
                 CycleForPairing();
             }
@@ -1510,12 +1413,7 @@ namespace ams::ble {
 
                 // A radio cycle is the one thing that lets a bonded pad pair again (skipped when the link ended
                 // because the console is going to sleep). An 8BitDo pad never bonds and needs none.
-                const bool try_kept_stack = have_ended_address && paired && !g_dropped_for_sleep && (reason != 0xFE55) && g_reconnect_keep_stack_next;
-                if (have_ended_address && !g_dropped_for_sleep) {
-                    ArmReconnect(ended_address, !try_kept_stack);
-                }
-                g_reconnect_keep_stack_next = !g_reconnect_keep_stack_next;
-                if (try_kept_stack && g_reconnect_pending) {
+                if (have_ended_address && !g_dropped_for_sleep && (reason != 0xFE55) && events::IsRadioEnabled() && ArmReconnect(ended_address)) {
                     continue;
                 }
                 if (!paired) {
@@ -1581,7 +1479,6 @@ namespace ams::ble {
             events::SetInputSink(DeliverInputReport);
             LoadRememberedDevice();
             LoadEightBitDoDevices();
-            ArmRememberedReconnect();
 
             for (;;) {
                 WaitForRadio();
@@ -1601,13 +1498,12 @@ namespace ams::ble {
 
                 // Switched on by its Xbox button (see WaitForXboxButton)
                 bool by_button = false;
-                bool already_bonded = false;
                 if (connected) {
                     g_reconnect_pending = false;
-                } else if (g_reconnect_pending && events::IsRadioEnabled() && !events::IsPairingWindowOpen() && !events::ClassicActivityWithin(TimeSpan::FromSeconds(2))) {
+                } else if (g_reconnect_pending && events::IsRadioEnabled()) {
                     g_reconnect_pending = false;
                     address = g_reconnect_address;
-                    connected = by_button = WaitForXboxButton(address, &conn_id, &already_bonded);
+                    connected = by_button = WaitForXboxButton(address, &conn_id);
                     if (!connected) {
                         continue;
                     }
@@ -1652,7 +1548,9 @@ namespace ams::ble {
                     log::Write("link lost during discovery reason=0x%04x", events::GetDisconnectReason());
                     Disconnect();
                     if (by_button) {
-                        NoteReconnectFailure("link lost during discovery");
+                        if (!NoteReconnectFailure("link lost during discovery")) {
+                            CycleForPairing();
+                        }
                     }
                     Idle(TimeSpan::FromSeconds(1));
                     continue;
@@ -1665,15 +1563,12 @@ namespace ams::ble {
                 // EXPERIMENT. An 8BitDo pad answers the console's LE legacy pairing at once and then serves nothing
                 // that needs encryption; see whether it serves its HID service without, before pairing at all
                 bool paired = false;
-                if (by_button && !g_reconnect_cycled && (g_controller_kind != ControllerKind_EightBitDo)) {
-                    // The stack was not restarted: the key the pad refuses has to go before a new one is made
-                    Result bond_rc = btdrvRemoveBond(address);
-                    log::Write("button test: old bond removed over the new link rc=0x%x", bond_rc.GetValue());
-                    events::Pump(TimeSpan::FromMilliSeconds(500));
-                    log::Write("button test: link still up=%u", !events::IsDisconnected());
-                }
-                if (already_bonded) {
-                    log::Write("button test: bond made without a link");
+                if (by_button && (g_controller_kind != ControllerKind_EightBitDo) && (g_reconnect_method == ReconnectMethod_Unencrypted)) {
+                    log::Write("button test: trying without encryption");
+                } else if (by_button && (g_controller_kind != ControllerKind_EightBitDo) && (g_reconnect_method == ReconnectMethod_RemoveThenRead)) {
+                    // The pad may ask for security by itself; leave it the time, and the log shows what it raises
+                    log::Write("button test: listening for 3 s, then authenticated reads");
+                    events::Pump(TimeSpan::FromSeconds(3));
                     paired = true;
                 } else if (g_controller_kind != ControllerKind_EightBitDo) {
                     if (g_cycle_pending) {
@@ -1710,7 +1605,9 @@ namespace ams::ble {
                         Disconnect();
                         if (by_button) {
                             log::Write("button test: link after the refused pairing: disconnected=%u reason=0x%04x", pair_lost, pair_reason);
-                            NoteReconnectFailure("pairing refused");
+                            if (NoteReconnectFailure("pairing refused")) {
+                                continue;
+                            }
                         }
                         // A cycle clears the backoff: the next attempt is against a fresh stack. A connection asked for
                         // within a couple of seconds of the cycle fails to be established (0x3e), so let it settle.
@@ -1748,7 +1645,7 @@ namespace ams::ble {
                 events::ClearGattFailure();
                 gatt::HidService hid;
                 rc = gatt::Subscribe(conn_id, &hid, paired ? BtdrvGattAuthReqType_NoMitm : BtdrvGattAuthReqType_None);
-                if (R_FAILED(rc) && !paired && !events::IsDisconnected()) {
+                if (R_FAILED(rc) && !paired && !by_button && !events::IsDisconnected()) {
                     log::Write("unencrypted subscription failed rc=0x%x gatt_result=%u, pairing", rc.GetValue(), events::GetGattFailure());
                     paired = Pair(address);
                     if (paired) {
@@ -1765,7 +1662,9 @@ namespace ams::ble {
                     }
                     Disconnect();
                     if (by_button) {
-                        NoteReconnectFailure("subscription failed");
+                        if (NoteReconnectFailure("subscription failed")) {
+                            continue;
+                        }
                         CycleForPairing();
                     }
                     Idle(TimeSpan::FromSeconds(1));
@@ -1773,7 +1672,7 @@ namespace ams::ble {
                 }
 
                 if (by_button) {
-                    log::Write("button test: SUCCESS cycled=%u teach=%d paired=%u", g_reconnect_cycled, g_teach_method, paired);
+                    log::Write("button test: method %d SUCCEEDED, paired=%u", g_reconnect_method, paired);
                 }
 
                 if (!Present(conn_id, address, hid, paired, managed)) {
