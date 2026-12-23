@@ -1245,7 +1245,6 @@ namespace ams::ble {
         // asked for without a link has SMP open the link itself, over LE for certain, so it is asked for right after
         // the cycle and kept up. The bond event that comes 5 s after every CreateBond, pad or no pad, says nothing.
         constexpr TimeSpan ReconnectWindow = TimeSpan::FromMinutes(5);
-        constexpr TimeSpan BondRequestTime = TimeSpan::FromSeconds(28);
         constexpr int MaxReconnectFailures = 3;
         constinit bool g_reconnect_pending = false;
         constinit int g_reconnect_failures = 0;
@@ -1305,10 +1304,9 @@ namespace ams::ble {
         }
 
         bool WaitForXboxButton(const bluetooth::Address &address, u32 *out_conn_id) {
-            // Nothing asked for within a couple of seconds of a radio cycle works
-            events::Pump(TimeSpan::FromSeconds(2));
+            events::Pump(TimeSpan::FromMilliSeconds(300));
             events::SetTarget(&address);
-            log::Write("button test: waiting %lds for the Xbox button, bond first", ReconnectWindow.GetSeconds());
+            log::Write("button test: waiting %lds for the Xbox button (keeping LTK in RAM)", ReconnectWindow.GetSeconds());
             g_reconnect_waiting = true;
 
             const auto start = os::GetSystemTick().ToTimeSpan();
@@ -1316,37 +1314,43 @@ namespace ams::ble {
             bool interrupted = false;
             while (!connected && !interrupted && ((os::GetSystemTick().ToTimeSpan() - start) < ReconnectWindow)) {
                 const auto asked = os::GetSystemTick().ToTimeSpan();
-                Result rc = btdrvCreateBond(address, BondTransport_Le);
-                log::Write("button test: btdrvCreateBond without a link rc=0x%x", rc.GetValue());
-
-                // Whether SMP has the link up isn't reported to GATT clients for certain. A connection request is
-                // answered at once: refused while there is no link, granted over the one there is.
-                int polls = 0;
-                while (!connected && !interrupted && ((os::GetSystemTick().ToTimeSpan() - asked) < BondRequestTime)) {
-                    EventRecord e;
-                    bool got = events::WaitFor(BtdrvBleEventType_ClientConnection, TimeSpan::FromSeconds(2), &e, [&](const EventRecord &r) {
-                        return AddressEqual(r.info.client_connection.address, address) && (r.info.client_connection.result == 0) && (r.info.client_connection.status == BleConnectionStatus_Connected);
-                    });
-                    if (!got && !ReconnectInterrupted()) {
-                        ++polls;
-                        rc = btdrvConnectGattServer(g_client_if, address, true, 0);
-                        got = R_SUCCEEDED(rc) && events::WaitFor(BtdrvBleEventType_ClientConnection, TimeSpan::FromMilliSeconds(500), &e, [&](const EventRecord &r) {
-                            return AddressEqual(r.info.client_connection.address, address);
-                        }) && (e.info.client_connection.result == 0) && (e.info.client_connection.status == BleConnectionStatus_Connected);
-                    }
-                    if (got) {
-                        *out_conn_id = e.info.client_connection.conn_id;
-                        events::SetConnection(*out_conn_id);
-                        g_setup_client_if = g_client_if;
-                        connected = true;
-                        log::Write("button test: CONNECTED %ld ms after the bond was asked for, conn_id=%u", (os::GetSystemTick().ToTimeSpan() - asked).GetMilliSeconds(), *out_conn_id);
-                    }
-                    interrupted = !connected && ReconnectInterrupted();
+                Result rc = btdrvConnectGattServer(g_client_if, address, true, 0);
+                log::Write("button test: btdrvConnectGattServer client_if=%u rc=0x%x", g_client_if, rc.GetValue());
+                if (R_FAILED(rc)) {
+                    events::Pump(TimeSpan::FromSeconds(1));
+                    interrupted = ReconnectInterrupted();
+                    continue;
                 }
-                if (!connected && events::IsRadioEnabled()) {
-                    rc = btdrvCancelBond(address);
-                    log::Write("button test: btdrvCancelBond rc=0x%x after %d polls", rc.GetValue(), polls);
-                    events::Pump(TimeSpan::FromMilliSeconds(500));
+
+                bool request_ended = false;
+                while (!connected && !request_ended && !interrupted && ((os::GetSystemTick().ToTimeSpan() - start) < ReconnectWindow)) {
+                    EventRecord e;
+                    const bool got = events::WaitFor(BtdrvBleEventType_ClientConnection, TimeSpan::FromSeconds(1), &e, [&](const EventRecord &r) {
+                        return AddressEqual(r.info.client_connection.address, address);
+                    });
+                    if (got) {
+                        auto &conn = e.info.client_connection;
+                        if ((conn.result == 0) && (conn.status == BleConnectionStatus_Connected)) {
+                            *out_conn_id = conn.conn_id;
+                            events::SetConnection(*out_conn_id);
+                            g_setup_client_if = g_client_if;
+                            connected = true;
+                            log::Write("button test: CONNECTED after %ld ms, conn_id=%u", (os::GetSystemTick().ToTimeSpan() - asked).GetMilliSeconds(), *out_conn_id);
+                        } else {
+                            request_ended = true;
+                            const s64 elapsed_ms = (os::GetSystemTick().ToTimeSpan() - asked).GetMilliSeconds();
+                            log::Write("button test: request ended after %ld ms result=%u status=%u reason=0x%04x", elapsed_ms, conn.result, conn.status, conn.reason);
+                            if (elapsed_ms < 1000) {
+                                // Immediate refusal (e.g. radio busy or stack forgot LE address type)
+                                interrupted = true;
+                            } else {
+                                events::Pump(TimeSpan::FromMilliSeconds(300));
+                            }
+                        }
+                    } else if (ReconnectInterrupted()) {
+                        interrupted = true;
+                        static_cast<void>(btdrvCancelConnectGattServer(g_client_if, address, true));
+                    }
                 }
             }
             g_reconnect_waiting = false;
@@ -1354,7 +1358,6 @@ namespace ams::ble {
             if (!connected) {
                 log::Write("button test: over (%s)", interrupted ? "interrupted" : "nothing connected");
                 events::SetTarget(nullptr);
-                // A bond left asked for keeps the stack refusing the next ones
                 if (events::IsRadioEnabled()) {
                     CycleForPairing();
                 }
@@ -1436,6 +1439,8 @@ namespace ams::ble {
                 }
                 if (g_dropped_for_sleep) {
                     log::Write("link was dropped for sleep, no radio cycle");
+                } else if (g_reconnect_pending) {
+                    log::Write("button test: keeping stack alive so LTK stays in RAM");
                 } else {
                     CycleForPairing();
                 }
@@ -1567,7 +1572,7 @@ namespace ams::ble {
                 // that needs encryption; see whether it serves its HID service without, before pairing at all
                 bool paired = false;
                 if (by_button) {
-                    log::Write("button test: bond asked for before the link, going straight to authenticated reads");
+                    log::Write("button test: reconnecting with stored LTK (patched btm_ble_set_encryption)");
                     paired = true;
                 } else if (g_controller_kind != ControllerKind_EightBitDo) {
                     if (g_cycle_pending) {
@@ -1640,14 +1645,6 @@ namespace ams::ble {
                     log::Write("unencrypted subscription failed rc=0x%x gatt_result=%u, pairing", rc.GetValue(), events::GetGattFailure());
                     paired = Pair(address);
                     if (paired) {
-                        events::ClearGattFailure();
-                        rc = gatt::Subscribe(conn_id, &hid);
-                    }
-                }
-                if (R_FAILED(rc) && by_button && !events::IsDisconnected()) {
-                    log::Write("button test: reads refused rc=0x%x gatt_result=%u, pairing over this link", rc.GetValue(), events::GetGattFailure());
-                    static_cast<void>(events::TakeBondComplete());
-                    if (Pair(address)) {
                         events::ClearGattFailure();
                         rc = gatt::Subscribe(conn_id, &hid);
                     }
@@ -1733,8 +1730,8 @@ namespace ams::ble {
         // marked usable again
         void DropLinksBeforeRadioOff() {
             if (g_reconnect_waiting.exchange(false)) {
-                Result rc = btdrvCancelBond(g_reconnect_address);
-                log::Write("radio going off: bond request withdrawn rc=0x%x", rc.GetValue());
+                Result rc = btdrvCancelConnectGattServer(g_client_if, g_reconnect_address, true);
+                log::Write("radio going off: connect request withdrawn rc=0x%x", rc.GetValue());
             }
 
             u32 link_ids[MaxLinks];
