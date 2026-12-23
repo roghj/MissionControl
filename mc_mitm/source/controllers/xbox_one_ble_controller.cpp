@@ -113,7 +113,7 @@ namespace ams::controller {
         // Strip the report id: over GATT the characteristic itself identifies the report
         R_UNLESS(size >= 1, svc::ResultInvalidSize());
         const u8 *data = reinterpret_cast<const u8 *>(report_buffer);
-        R_RETURN(btdrvWriteGattCharacteristic(m_conn_id, m_service_primary, &m_service_id, &m_output_report_id, &data[1], size - 1, BtdrvGattAuthReqType_NoMitm, false));
+        R_RETURN(btdrvWriteGattCharacteristic(m_conn_id, m_service_primary, &m_service_id, &m_output_report_id, &data[1], size - 1, m_encrypted ? BtdrvGattAuthReqType_NoMitm : BtdrvGattAuthReqType_None, false));
     }
 
 }

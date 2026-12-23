@@ -179,6 +179,11 @@ namespace ams::ble::gatt {
             // The stack drops the link itself when encryption fails
             R_UNLESS(!events::IsDisconnected(), ResultNoConnection());
 
+            // Without encryption the pad refuses these reads, and nothing depends on what they return
+            if (auth == BtdrvGattAuthReqType_None) {
+                break;
+            }
+
             if (IsUuid16(attr.id.uuid, GattCharHidInformation) || IsUuid16(attr.id.uuid, GattCharReportMap)) {
                 const u32 results = events::GetGattResultCount();
                 Result rc;

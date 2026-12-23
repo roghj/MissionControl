@@ -37,6 +37,9 @@ namespace ams::controller {
             , m_output_report_id(output_report_id) { }
 
             Result HandleInputReport(const u8 *data, size_t size) override;
+            // An authenticated write on a link that isn't encrypted makes the stack try a key the pad refuses, and drop the link
+            void SetEncrypted(bool encrypted) { m_encrypted = encrypted; }
+
             Result HandleNeutralReport() override;
             bool ReportHasShoulderButtons(const u8 *data, size_t size) const override;
             bool ReportHasAnyInput(const u8 *data, size_t size) const override;
@@ -48,6 +51,7 @@ namespace ams::controller {
 
         private:
             u32 m_conn_id;
+            bool m_encrypted = true;
             BtdrvGattId m_service_id;
             bool m_service_primary;
             BtdrvGattId m_output_report_id;

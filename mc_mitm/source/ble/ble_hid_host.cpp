@@ -115,6 +115,7 @@ namespace ams::ble {
             s64 present_tick = 0;
             s64 last_input_tick = 0;
             s64 last_probe_tick = 0;
+            u32 input_count = 0;
         };
 
         constinit os::SdkMutex g_controller_lock;
@@ -261,6 +262,7 @@ namespace ams::ble {
             events::RemoveClaimedAddress(removed.address);
             ReleaseManagedPath();
             events::LogAddress("controller removed from the system", removed.address);
+            log::Write("  it was connected for %ld s and sent %u input reports", (os::GetSystemTick() - os::Tick(removed.present_tick)).ToTimeSpan().GetSeconds(), removed.input_count);
 
             if (link_down && !by_cycle && (removed.kind == ControllerKind_EightBitDo) && !removed.managed && !g_eightbitdo_managed &&
                 ((os::GetSystemTick() - os::Tick(removed.present_tick)).ToTimeSpan() < LinkProbation)) {
@@ -340,6 +342,7 @@ namespace ams::ble {
                 for (auto &link : g_links) {
                     if (link.used && (link.conn_id == conn_id)) {
                         link.last_input_tick = os::GetSystemTick().GetInt64Value();
+                        ++link.input_count;
                         controller = link.controller;
                         eightbitdo = link.kind == ControllerKind_EightBitDo;
                         break;
@@ -1129,6 +1132,7 @@ namespace ams::ble {
                 return false;
             } else {
                 auto c = std::make_shared<controller::XboxOneBleController>(address, conn_id, hid.service.id, hid.service.is_primary, hid.output_report.id);
+                c->SetEncrypted(paired);
                 ble_controller = c;
                 controller = c;
             }
@@ -1235,6 +1239,8 @@ namespace ams::ble {
         //   advertising straight at this console, that is, it does remember it;
         // - after a radio cycle the request is turned down at once (result 26), whatever is tried (connection
         //   parameters, paired device records, background request): the stack has forgotten the address is an LE one;
+        // - without encryption the pad refuses reads of its HID information and report map (gatt result 18), which are
+        //   not needed, but accepts the subscription to its input reports;
         // - the key left from the last pairing fails (gatt result 9), and a new bond asked for over the new link
         //   with the old one still on record makes the stack drop the link within 90 ms.
         // So the stack is left alone, and each press of the button tries the next of the ways below. The ones that
@@ -1247,10 +1253,14 @@ namespace ams::ble {
             ReconnectMethod_RestartBle,     // only the LE half of the stack restarted, then a new bond
             ReconnectMethod_Count
         };
-        constexpr TimeSpan ReconnectWindow = TimeSpan::FromSeconds(60);
+        constexpr TimeSpan ReconnectWindow = TimeSpan::FromMinutes(5);
         constinit bool g_reconnect_pending = false;
         constinit int g_reconnect_method = ReconnectMethod_Unencrypted;
         constinit bluetooth::Address g_reconnect_address = {};
+
+        // The link last brought up by the Xbox button, until input has been seen on it
+        constinit u32 g_reconnect_unproven = InvalidConnId;
+        constexpr TimeSpan ReconnectProofTime = TimeSpan::FromSeconds(25);
 
         bool ArmReconnect(const bluetooth::Address &address) {
             if (!mitm::GetGlobalConfig()->ble.xbox_button_reconnect || (g_reconnect_method >= ReconnectMethod_Count)) {
@@ -1302,14 +1312,14 @@ namespace ams::ble {
                 log::Write("button test: radio went off");
                 return true;
             }
-            if (events::IsPairingWindowOpen() || events::ClassicActivityWithin(TimeSpan::FromSeconds(2))) {
-                log::Write("button test: radio needed for something else");
+            if (events::IsPairingWindowOpen()) {
+                log::Write("button test: Controllers screen opened");
                 return true;
             }
             return false;
         }
 
-        enum ReconnectWait { ReconnectWait_Connected, ReconnectWait_Refused, ReconnectWait_TimedOut, ReconnectWait_Interrupted };
+        enum ReconnectWait { ReconnectWait_Connected, ReconnectWait_Refused, ReconnectWait_TimedOut, ReconnectWait_Interrupted, ReconnectWait_Postponed };
 
         // One direct connection request, held until it is answered or the time is up
         ReconnectWait HoldConnectionRequest(const bluetooth::Address &address, TimeSpan window, u32 *out_conn_id) {
@@ -1329,6 +1339,11 @@ namespace ams::ble {
                     result = ReconnectWait_Interrupted;
                     break;
                 }
+                // A classic pad connecting needs the radio to itself
+                if (events::ClassicActivityWithin(TimeSpan::FromSeconds(2))) {
+                    result = ReconnectWait_Postponed;
+                    break;
+                }
                 EventRecord e;
                 if (!events::WaitFor(BtdrvBleEventType_ClientConnection, TimeSpan::FromMilliSeconds(250), &e, [&](const EventRecord &r) {
                     return AddressEqual(r.info.client_connection.address, address) || (r.info.client_connection.result != 0);
@@ -1346,7 +1361,8 @@ namespace ams::ble {
                 }
                 log::Write("button test: request ended after %ld ms result=%u status=%u reason=0x%04x", elapsed_ms, c.result, c.status, c.reason);
                 g_reconnect_waiting = false;
-                return ReconnectWait_Refused;
+                // The stack gives a request up by itself after 30 s; one turned down at once will be so every time
+                return (elapsed_ms > 5000) ? ReconnectWait_TimedOut : ReconnectWait_Refused;
             }
 
             if (g_reconnect_waiting.exchange(false) && events::IsRadioEnabled()) {
@@ -1382,9 +1398,19 @@ namespace ams::ble {
             }
             events::Pump(TimeSpan::FromMilliSeconds(300));
 
-            const ReconnectWait result = HoldConnectionRequest(address, ReconnectWindow, out_conn_id);
-            if (result == ReconnectWait_Connected) {
-                return true;
+            const auto deadline = os::GetSystemTick().ToTimeSpan() + ReconnectWindow;
+            ReconnectWait result;
+            for (;;) {
+                const auto now = os::GetSystemTick().ToTimeSpan();
+                result = (now < deadline) ? HoldConnectionRequest(address, deadline - now, out_conn_id) : ReconnectWait_TimedOut;
+                if (result == ReconnectWait_Connected) {
+                    return true;
+                }
+                if (((result == ReconnectWait_TimedOut) && (os::GetSystemTick().ToTimeSpan() < deadline)) || (result == ReconnectWait_Postponed)) {
+                    events::Pump((result == ReconnectWait_Postponed) ? TimeSpan::FromSeconds(3) : TimeSpan::FromMilliSeconds(300));
+                    continue;
+                }
+                break;
             }
 
             // Nothing more can come of it: let the sync button work as usual
@@ -1399,9 +1425,46 @@ namespace ams::ble {
             return false;
         }
 
+        // Whether the link brought up by the button really carries input is only known once something is pressed
+        void ProveReconnect() {
+            if (g_reconnect_unproven == InvalidConnId) {
+                return;
+            }
+            u32 inputs = 0;
+            s64 since_ms = 0;
+            bool found = false;
+            {
+                std::scoped_lock lk(g_controller_lock);
+                for (auto &link : g_links) {
+                    if (link.used && (link.conn_id == g_reconnect_unproven)) {
+                        found = true;
+                        inputs = link.input_count;
+                        since_ms = (os::GetSystemTick() - os::Tick(link.present_tick)).ToTimeSpan().GetMilliSeconds();
+                    }
+                }
+            }
+            if (!found) {
+                return;
+            }
+            if (inputs > 0) {
+                log::Write("button test: method %d WORKS, input received within %ld ms (%u reports)", g_reconnect_method, since_ms, inputs);
+                g_reconnect_unproven = InvalidConnId;
+            } else if (since_ms > ReconnectProofTime.GetMilliSeconds()) {
+                const u32 conn_id = g_reconnect_unproven;
+                g_reconnect_unproven = InvalidConnId;
+                log::Write("button test: no input in %ld ms, closing the link", since_ms);
+                static_cast<void>(TeardownLink(conn_id, false));
+                events::Pump(TimeSpan::FromSeconds(1));
+                if (!NoteReconnectFailure("connected, but no input arrived")) {
+                    CycleForPairing();
+                }
+            }
+        }
+
         // Neutral reports for new controllers, and the ends of established links
         void ServiceLinks() {
             ServiceNeutralReports();
+            ProveReconnect();
 
             u32 conn_id;
             u16 reason;
@@ -1413,6 +1476,12 @@ namespace ams::ble {
 
                 // A radio cycle is the one thing that lets a bonded pad pair again (skipped when the link ended
                 // because the console is going to sleep). An 8BitDo pad never bonds and needs none.
+                if (g_reconnect_unproven == conn_id) {
+                    g_reconnect_unproven = InvalidConnId;
+                    if (NoteReconnectFailure("link ended before any input")) {
+                        continue;
+                    }
+                }
                 if (have_ended_address && !g_dropped_for_sleep && (reason != 0xFE55) && events::IsRadioEnabled() && ArmReconnect(ended_address)) {
                     continue;
                 }
@@ -1672,7 +1741,8 @@ namespace ams::ble {
                 }
 
                 if (by_button) {
-                    log::Write("button test: method %d SUCCEEDED, paired=%u", g_reconnect_method, paired);
+                    log::Write("button test: method %d connected and subscribed, paired=%u; press buttons now", g_reconnect_method, paired);
+                    g_reconnect_unproven = conn_id;
                 }
 
                 if (!Present(conn_id, address, hid, paired, managed)) {
