@@ -12,10 +12,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Versao oficial do Mission Control em que este fork se baseia
-  BASE_TAG: v0.16.2
-
 jobs:
   build:
     name: Firmware ${{ matrix.firmware }}
@@ -25,40 +21,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Atmosphere 1.12.2
-          - firmware: 23.5.0
-            atmosphere_libs: 75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1
-            libnx: b156b4774fb2df7b93402169509266da7547fc4c
-          # Atmosphere 1.12.3
-          - firmware: 23.6.0
-            atmosphere_libs: 6a7cd000308f1db6598363505531c480d179b184
-            libnx: 846b36ed45ee65afaafc683edc77cb115b58c689
+        # As bibliotecas de cada firmware ficam em scripts/build.sh
+        firmware: ['23.5.0', '23.6.0']
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - name: Baixar as bibliotecas deste firmware
-        run: |
-          git config --global --add safe.directory '*'
-          git submodule update --init --recursive
-          git -C lib/Atmosphere-libs checkout ${{ matrix.atmosphere_libs }}
-          git -C lib/libnx checkout ${{ matrix.libnx }}
-
-      - name: Compilar libnx
-        run: make -C lib/libnx -j"$(nproc)" install
-
-      - name: Compilar Mission Control
-        run: make dist -j"$(nproc)" GIT_TAG="$BASE_TAG" GIT_BRANCH=ble-xbox
-
-      - name: Conferir o pacote
-        run: |
-          test -s dist/atmosphere/contents/010000000000bd00/exefs.nsp
-          test -f dist/atmosphere/contents/010000000000bd00/flags/boot2.flag
-          mkdir out
-          mv dist/*.zip "out/MissionControl-${BASE_TAG#v}-ble-xbox-fw${{ matrix.firmware }}.zip"
+      - name: Compilar
+        env:
+          SRC: ${{ github.workspace }}
+          BUILD: /tmp/build
+          OUT: ${{ github.workspace }}/out
+        run: bash scripts/build.sh ${{ matrix.firmware }}
 
       - uses: actions/upload-artifact@v4
         with:

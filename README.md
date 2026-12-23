@@ -5,6 +5,8 @@
 > BLE code by Henrique Ferrolho, Adrian Bueno (Steklorez / adrian7123) and Nicolas Gabriel Da Silva Bentes ([Ruby](https://github.com/NicolasGSilva/Ruby)). Licensed under GPL-2.0, as the original.
 >
 > The controller does not remember the console: hold its **sync** button every time it is switched on. BLE options are in the `[ble]` section of `/config/MissionControl/missioncontrol.ini`; the log goes to `/config/MissionControl/ble.log`.
+>
+> **Como compilar:** no Windows com devkitPro (Switch Development), dê dois cliques em `compilar.bat` e escolha o firmware; o zip sai na pasta `saida`. O GitHub Actions também gera os zips a cada envio (aba *Actions* → última execução → *Artifacts*).
 
 <p align="left">
 <a href="https://github.com/ndeadly/MissionControl/blob/master/LICENSE"><img alt="GitHub" src="https://img.shields.io/github/license/ndeadly/MissionControl"></a>
