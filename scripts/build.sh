@@ -40,7 +40,14 @@ for d in devkitA64 tools portlibs; do
 done
 export DEVKITPRO="$DKP"
 if ! command -v zip >/dev/null; then  # o MSYS2 do devkitPro nao traz zip, mas traz o bsdtar
-    printf '%s\n' '#!/bin/bash' '[ "$1" = -r ] && shift' 'out="$1"; shift' 'exec bsdtar --format zip -cf "$out" "$@"' > "$BUILD/bin/zip"
+    cat <<'EOF' > "$BUILD/bin/zip"
+#!/bin/bash
+[ "$1" = -r ] && shift
+out="$1"; shift
+args=()
+for a in "$@"; do args+=("${a#./}"); done
+exec bsdtar --format zip -cf "$out" "${args[@]}"
+EOF
     chmod +x "$BUILD/bin/zip"; export PATH="$BUILD/bin:$PATH"
 fi
 
