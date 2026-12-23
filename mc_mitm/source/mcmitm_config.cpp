@@ -45,7 +45,8 @@ namespace ams::mitm {
                 .enable = true,
                 .log = true,
                 .radio_cycle = true,
-                .auto_connect = true
+                .auto_connect = true,
+                .xbox_button_reconnect = true
             }
         };
 
@@ -132,6 +133,8 @@ namespace ams::mitm {
                     ParseBoolean(value, &config->ble.radio_cycle);
                 } else if (strcasecmp(name, "auto_connect") == 0) {
                     ParseBoolean(value, &config->ble.auto_connect);
+                } else if (strcasecmp(name, "xbox_button_reconnect") == 0) {
+                    ParseBoolean(value, &config->ble.xbox_button_reconnect);
                 }
             } else {
                 return 0;

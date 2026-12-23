@@ -47,6 +47,7 @@ namespace ams::mitm {
             bool log;
             bool radio_cycle;
             bool auto_connect;
+            bool xbox_button_reconnect;
         } ble;
     };
 
