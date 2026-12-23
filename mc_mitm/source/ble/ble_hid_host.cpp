@@ -1079,13 +1079,7 @@ namespace ams::ble {
 
         // The stack never pairs on its own: an authenticated request on an unbonded link just fails. Pairing is
         // Just Works and needs no confirmation from the controller.
-        // The event that reports the bond comes 5 s after it was asked for whatever happens, unless it is refused. The
-        // pad itself asks for new connection parameters about 1 s in, once it is done pairing: go by that, and fall
-        // back on the event if the link turns out not to be encrypted.
-        constinit bool g_paired_early = false;
-
         bool Pair(const bluetooth::Address &address) {
-            g_paired_early = false;
             const auto asked = os::GetSystemTick();
             Result rc = btdrvCreateBond(address, BondTransport_Le);
             log::Write("btdrvCreateBond rc=0x%x", rc.GetValue());
@@ -1097,16 +1091,7 @@ namespace ams::ble {
             // followed by the stack dropping the link)
             const auto deadline = os::GetSystemTick().ToTimeSpan() + TimeSpan::FromSeconds(10);
             while (os::GetSystemTick().ToTimeSpan() < deadline) {
-                EventRecord update;
-                if (events::WaitFor(BtdrvBleEventType_ConnectionUpdate, TimeSpan::FromMilliSeconds(200), &update, [](const EventRecord &r) { return r.info.connection_update.conn_id == events::GetConnection(); })) {
-                    events::Pump(TimeSpan::FromMilliSeconds(300));
-                    const s64 update_ms = (os::GetSystemTick() - asked).ToTimeSpan().GetMilliSeconds();
-                    if ((update_ms > 700) && !events::IsDisconnected()) {
-                        log::Write("pad asked for its connection parameters after %ld ms, taking it for paired", update_ms);
-                        g_paired_early = true;
-                        return true;
-                    }
-                }
+                events::Pump(TimeSpan::FromMilliSeconds(200));
                 if (events::IsDisconnected()) {
                     break;
                 }
@@ -1661,20 +1646,11 @@ namespace ams::ble {
                 }
                 if (R_FAILED(rc) && by_button && !events::IsDisconnected()) {
                     log::Write("button test: reads refused rc=0x%x gatt_result=%u, pairing over this link", rc.GetValue(), events::GetGattFailure());
+                    static_cast<void>(events::TakeBondComplete());
                     if (Pair(address)) {
                         events::ClearGattFailure();
                         rc = gatt::Subscribe(conn_id, &hid);
                     }
-                }
-                // Taken for paired early (see Pair) and it was not: wait for the event that used to be waited for
-                if (R_FAILED(rc) && g_paired_early && !events::IsDisconnected()) {
-                    log::Write("not paired yet, rc=0x%x gatt_result=%u; waiting for the bond event", rc.GetValue(), events::GetGattFailure());
-                    for (int i = 0; (i < 30) && !events::TakeBondComplete() && !events::IsDisconnected(); ++i) {
-                        events::Pump(TimeSpan::FromMilliSeconds(200));
-                    }
-                    events::Pump(TimeSpan::FromMilliSeconds(500));
-                    events::ClearGattFailure();
-                    rc = gatt::Subscribe(conn_id, &hid);
                 }
                 if (R_FAILED(rc)) {
                     log::Write("subscription failed rc=0x%x gatt_result=%u disconnected=%u reason=0x%04x", rc.GetValue(), events::GetGattFailure(),
